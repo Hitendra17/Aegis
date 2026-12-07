@@ -1,7 +1,9 @@
 import json
 import os
+import signal
 import shutil
 import subprocess
+import sys
 from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -12,6 +14,7 @@ from deepagents.middleware.filesystem import FilesystemMiddleware
 from langchain_core.tools import tool
 
 from aegis.authorization import validate_local_lab_url
+from aegis.config import settings
 
 ORCHESTRATOR_MAX_CONCURRENCY = 2
 ASSESSMENT_TASKS = (
@@ -167,9 +170,9 @@ def run_configured_scanners(target_url: str, scope_json: str = "{}") -> str:
     except ValueError as exc:
         return json.dumps({"status": "rejected", "reason": str(exc)})
 
-    # An explicit opt-out keeps deployments without scanner binaries deterministic.
-    if os.getenv("AEGIS_EXTERNAL_SCANNERS", "true").lower() not in {"1", "true", "yes"}:
-        return json.dumps({"status": "disabled", "reason": "AEGIS_EXTERNAL_SCANNERS is disabled."})
+    mode = os.getenv("SCANNER_MODE", os.getenv("AEGIS_SCANNER_MODE", settings.scanner_mode)).lower()
+    if mode not in {"subprocess", "container"}:
+        return json.dumps({"status": "disabled", "reason": "SCANNER_MODE must be subprocess or container."})
 
     commands = {
         "zap": [
@@ -181,18 +184,39 @@ def run_configured_scanners(target_url: str, scope_json: str = "{}") -> str:
     }
     output: dict[str, Any] = {}
     for name, candidates in commands.items():
-        executable, args = next(((candidate, argv) for candidate, argv in candidates if shutil.which(candidate)),
-                                (None, None))
+        executable, args = next(((candidate, argv) for candidate, argv in candidates if shutil.which(candidate)), (None, None))
         if executable is None or args is None:
             output[name] = {"status": "not_installed", "executable": candidates[0][0]}
             continue
-        args[0] = shutil.which(executable)
+        if mode == "container":
+            image = os.getenv("SCANNER_CONTAINER_IMAGE", settings.scanner_container_image)
+            network = os.getenv("SCANNER_CONTAINER_NETWORK", settings.scanner_container_network)
+            if not image or not shutil.which("docker"):
+                output[name] = {"status": "container_unavailable", "reason": "SCANNER_CONTAINER_IMAGE and Docker are required."}
+                continue
+            command = ["docker", "run", "--rm", "--network", network, "--cpus", "1", "--memory", "512m",
+                       "--pids-limit", "128", image, *args]
+        else:
+            command = [shutil.which(executable), *args[1:]]
         try:
-            completed = subprocess.run(args, capture_output=True, text=True, timeout=30, check=False)
-            output[name] = {"status": "completed" if completed.returncode == 0 else "completed_with_errors",
-                            "returncode": completed.returncode, "stdout": completed.stdout[-12000:],
-                            "stderr": completed.stderr[-4000:]}
+            def limit_child() -> None:
+                if sys.platform != "win32":
+                    import resource
+                    resource.setrlimit(resource.RLIMIT_CPU, (30, 30))
+                    resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
+                    resource.setrlimit(resource.RLIMIT_FSIZE, (20 * 1024 * 1024, 20 * 1024 * 1024))
+            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, start_new_session=True, preexec_fn=limit_child if sys.platform != "win32" else None,
+                                       env={"PATH": os.getenv("PATH", ""), "LANG": "C"})
+            stdout, stderr = process.communicate(timeout=30)
+            output[name] = {"status": "completed" if process.returncode == 0 else "completed_with_errors",
+                            "returncode": process.returncode, "stdout": stdout[-12000:], "stderr": stderr[-4000:],
+                            "runner": mode}
         except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (AttributeError, ProcessLookupError, PermissionError):
+                process.kill()
             output[name] = {"status": "timed_out", "timeout_seconds": 30}
         except OSError as exc:
             output[name] = {"status": "failed", "reason": str(exc)}
@@ -378,7 +402,7 @@ def web_discovery_summary(target_id: int, discovery_json: str, scope_json: str =
 
 
 def create_aegis_agent(model: str, checkpointer=None):
-    """Construct the authorization-first Deep Agents graph with four specialists."""
+    """Construct the authorization-first Deep Agents graph with five specialists."""
     return create_deep_agent(
         model=model,
         tools=[orchestrator_plan, reconnaissance_summary, scanner_summary, auth_api_summary, injection_summary,
@@ -391,7 +415,13 @@ def create_aegis_agent(model: str, checkpointer=None):
                        "Delegate only the tasks currently assigned by orchestrator_plan, wait for that wave, "
                        "then call orchestrator_plan with completed tasks for the next wave. "
                        "Never exceed its concurrency limit, and use it again to report final coverage. "
-                       "Report evidence and uncertainty; do not invent vulnerabilities."),
+                       "Report evidence and uncertainty; do not invent vulnerabilities. "
+                       "Your final response MUST include exactly one <aegis-findings> JSON block with the shape "
+                       "{\"findings\":[{\"title\":\"...\",\"category\":\"...\",\"endpoint\":\"...\","
+                       "\"severity\":\"info|low|medium|high|critical\",\"confidence\":0.0,\"evidence\":\"...\","
+                       "\"verified\":false,\"severity_rationale\":\"...\",\"remediation\":\"...\"}]}. "
+                       "Use an empty findings list when evidence is insufficient; never invent a finding. "
+                       "Also include exactly one <aegis-coverage> JSON block with every completed task name."),
         middleware=[_no_filesystem_tools()],
         subagents=[
             {"name": "reconnaissance", "description": "Map routes, technologies, forms, APIs, and attack surface.",

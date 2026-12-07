@@ -9,6 +9,17 @@ class Settings(BaseSettings):
     model: str = "anthropic:claude-sonnet-4-5"
     api_url: str = "http://localhost:8000"
     artifact_dir: str = "./artifacts"
+    api_key: str | None = None
+    require_api_key: bool = True
+    oidc_issuer: str | None = None
+    oidc_audience: str | None = None
+    oidc_jwks_url: str | None = None
+    scan_timeout_seconds: int = 900
+    scan_lease_seconds: int = 120
+    scanner_mode: str = "disabled"
+    scanner_container_image: str | None = None
+    scanner_container_network: str = "aegis_default"
+    auto_migrate_dev: bool = True
 
 
 settings = Settings()

@@ -10,13 +10,15 @@ Aegis is an authorization-first web assessment platform. This initial implementa
 - Deep Agents SDK (`create_deep_agent`) as the agent harness with native `task` delegation to Reconnaissance and Web Discovery specialists.
 - A small local training web app, isolated in Compose.
 - SSE events for scan stages, tools, LangGraph nodes, nested subagent namespaces, and completion.
+- Structured discovery evidence and persisted, owner-scoped findings.
+- Optional API-key authentication with `API_KEY` and `REQUIRE_API_KEY=true`.
 
 The model call requires a matching provider key, such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`, or a reachable local Ollama model. Configure `.env` from `.env.example`; set `MODEL` to an Anthropic, OpenAI, or Ollama model. A scan without model credentials completes deterministic safe HTTP discovery, then reports the model error in its streamed scan events; no model result is fabricated.
 
 ## Run with Docker Compose
 
 ```sh
-cp .env.example .env
+cp .env.example .env  # create this file from your deployment secret store if absent
 # Add the chosen model provider key to .env
 docker compose up --build
 ```
@@ -28,6 +30,7 @@ Open the Streamlit UI at <http://localhost:8501>. The API is at <http://localhos
 ```sh
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
+.venv/bin/alembic upgrade head
 .venv/bin/uvicorn aegis.api:app --reload
 ```
 
@@ -37,10 +40,16 @@ Run the UI separately with `.venv/bin/streamlit run aegis/streamlit_app.py`. SQL
 
 - `POST /targets` — register a local lab URL with `authorization_confirmed: true`.
 - `POST /scans?target_id=N` — create a scan record.
-- `GET /scans/{id}/events` — execute and stream one scan as server-sent events.
+- `POST /scans/{id}/start` — enqueue exactly one background scan execution.
+- `POST /scans/{id}/cancel` — request cancellation of a running scan.
+- `GET /scans/{id}/events` — read persisted server-sent events; it does not start a scan.
 - `GET /scans/{id}` — retrieve scan metadata and findings.
 - `GET /scans/{id}/artifact` — retrieve the durable JSON artifact.
 - `GET /health` — readiness summary.
+
+API authentication is enabled by default. Use either database-backed API keys (`X-API-Key` plus `X-Owner-ID`) or configure `OIDC_ISSUER`, `OIDC_AUDIENCE`, and `OIDC_JWKS_URL` for signed bearer-token authentication. The bootstrap `API_KEY` creates the `local` owner; `POST /users` provisions additional owner API keys. Set `AUTO_MIGRATE_DEV=true` only for local additive development migrations; Docker runs `alembic upgrade head` before starting the API.
+
+Scanner execution is disabled by default. Set `SCANNER_MODE=subprocess` for a resource-limited child process or `SCANNER_MODE=container` with `SCANNER_CONTAINER_IMAGE` and `SCANNER_CONTAINER_NETWORK` for container execution.
 
 ## Security boundary
 
