@@ -28,6 +28,7 @@ def init_db() -> None:
         "user": [
             ("owner_id", "VARCHAR"),
             ("api_key_hash", "VARCHAR"),
+            ("role", "VARCHAR NOT NULL DEFAULT 'member'"),
             ("active", "BOOLEAN NOT NULL DEFAULT TRUE"),
             ("created_at", "TIMESTAMP"),
         ],

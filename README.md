@@ -46,8 +46,13 @@ Run the UI separately with `.venv/bin/streamlit run aegis/streamlit_app.py`. SQL
 - `GET /scans/{id}` — retrieve scan metadata and findings.
 - `GET /scans/{id}/artifact` — retrieve the durable JSON artifact.
 - `GET /health` — readiness summary.
+- `POST /users/{owner}/rotate-key` — rotate an owner API key with the bootstrap key.
+- `POST /users/{owner}/disable` — revoke an owner by disabling its key.
+- `POST /users/{owner}/role` — set `member` or `admin` role with the bootstrap key.
 
 API authentication is enabled by default. Use either database-backed API keys (`X-API-Key` plus `X-Owner-ID`) or configure `OIDC_ISSUER`, `OIDC_AUDIENCE`, and `OIDC_JWKS_URL` for signed bearer-token authentication. The bootstrap `API_KEY` creates the `local` owner; `POST /users` provisions additional owner API keys. Set `AUTO_MIGRATE_DEV=true` only for local additive development migrations; Docker runs `alembic upgrade head` before starting the API.
+
+Scan work is queued in the database and claimed by a lifespan worker. Expired leases can be reclaimed by another API process, while Redis provides an optional per-scan lock. The API also records audit events for identity and scan lifecycle actions and applies a per-owner request limit.
 
 Scanner execution is disabled by default. Set `SCANNER_MODE=subprocess` for a resource-limited child process or `SCANNER_MODE=container` with `SCANNER_CONTAINER_IMAGE` and `SCANNER_CONTAINER_NETWORK` for container execution.
 

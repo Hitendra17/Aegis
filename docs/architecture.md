@@ -11,7 +11,7 @@ The agent harness is the official Python Deep Agents SDK. `aegis.agent.create_ae
 1. A user registers a URL and explicitly confirms authorization.
 2. The backend restricts the URL to the local lab allowlist and persists the target.
 3. A scan row is created for that authorized target ID.
-4. A background worker acquires a lease, performs bounded streaming GET discovery, and persists same-origin links, forms, inputs, scripts, headers, cookies, and technology hints.
+4. A database-backed background worker claims a scan lease, performs bounded streaming GET discovery, and persists same-origin links, forms, inputs, scripts, headers, cookies, and technology hints. Expired leases are reclaimable by another API process.
 5. The discovery payload is sent to Deep Agents, which is instructed to delegate the analysis to both specialists through `task`.
 6. LangGraph update and subgraph events are persisted and streamed.
 7. Discovery and model transcript are stored as a JSON artifact. Findings have a durable table/API schema for later verifier integration.

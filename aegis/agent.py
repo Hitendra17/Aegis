@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import signal
@@ -160,7 +161,7 @@ def reconnaissance_summary(target_id: int, discovery_json: str, scope_json: str 
 
 
 @tool
-def run_configured_scanners(target_url: str, scope_json: str = "{}") -> str:
+async def run_configured_scanners(target_url: str, scope_json: str = "{}") -> str:
     """Run installed ZAP/Nuclei baseline checks against an authorized local-lab URL only."""
     scope = _scope_manifest(scope_json, target_url)
     if "error" in scope:
@@ -205,18 +206,23 @@ def run_configured_scanners(target_url: str, scope_json: str = "{}") -> str:
                     resource.setrlimit(resource.RLIMIT_CPU, (30, 30))
                     resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))
                     resource.setrlimit(resource.RLIMIT_FSIZE, (20 * 1024 * 1024, 20 * 1024 * 1024))
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                       text=True, start_new_session=True, preexec_fn=limit_child if sys.platform != "win32" else None,
-                                       env={"PATH": os.getenv("PATH", ""), "LANG": "C"})
-            stdout, stderr = process.communicate(timeout=30)
+            process = await asyncio.create_subprocess_exec(
+                *command, stdin=subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, start_new_session=True,
+                preexec_fn=limit_child if sys.platform != "win32" else None,
+                env={"PATH": os.getenv("PATH", ""), "LANG": "C"})
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(process.communicate(), timeout=30)
+            stdout = stdout_bytes.decode(errors="replace")
+            stderr = stderr_bytes.decode(errors="replace")
             output[name] = {"status": "completed" if process.returncode == 0 else "completed_with_errors",
                             "returncode": process.returncode, "stdout": stdout[-12000:], "stderr": stderr[-4000:],
                             "runner": mode}
-        except subprocess.TimeoutExpired:
+        except asyncio.TimeoutError:
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except (AttributeError, ProcessLookupError, PermissionError):
                 process.kill()
+            await process.wait()
             output[name] = {"status": "timed_out", "timeout_seconds": 30}
         except OSError as exc:
             output[name] = {"status": "failed", "reason": str(exc)}

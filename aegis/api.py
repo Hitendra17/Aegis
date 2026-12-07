@@ -1,8 +1,10 @@
 import asyncio
+from contextlib import asynccontextmanager
 import hmac
 import json
 import math
 import os
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,16 +21,33 @@ from aegis.artifacts import persist_artifact
 from aegis.authorization import validate_local_lab_url
 from aegis.db import init_db, session_scope
 from aegis.discovery import discover
-from aegis.models import Finding, Scan, ScanEvent, Target, User
+from aegis.models import AuditEvent, Finding, Scan, ScanEvent, Target, User
 from aegis.config import settings
 from aegis.security import generate_api_key, hash_api_key, verify_api_key, verify_oidc_token
 
-app = FastAPI(title="Aegis API", version="0.1.0")
+_worker_wakeup = asyncio.Event()
+_worker_stop = asyncio.Event()
+_worker_task: asyncio.Task | None = None
+_rate_window: dict[str, tuple[float, int]] = {}
 
 
-@app.on_event("startup")
-def startup() -> None:
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global _worker_task
     init_db()
+    _worker_stop.clear()
+    _worker_task = asyncio.create_task(_scan_worker_loop())
+    try:
+        yield
+    finally:
+        _worker_stop.set()
+        _worker_wakeup.set()
+        if _worker_task:
+            await _worker_task
+            _worker_task = None
+
+
+app = FastAPI(title="Aegis API", version="0.1.0", lifespan=lifespan)
 
 
 def get_session():
@@ -43,6 +62,10 @@ class TargetRequest(BaseModel):
 
 class UserRequest(BaseModel):
     owner_id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_.-]+$")
+
+
+class UserRoleRequest(BaseModel):
+    role: str = Field(default="member", pattern=r"^(member|admin)$")
 
 
 def current_owner(x_api_key: str | None = Header(default=None), authorization: str | None = Header(default=None),
@@ -62,16 +85,36 @@ def current_owner(x_api_key: str | None = Header(default=None), authorization: s
             raise HTTPException(401, f"OIDC authentication failed: {type(exc).__name__}") from exc
         if x_owner_id and x_owner_id != owner:
             raise HTTPException(403, "X-Owner-ID does not match the OIDC tenant")
+        _enforce_rate_limit(owner)
         return owner
     x_owner_id = x_owner_id or "local"
     if len(x_owner_id) > 100 or any(char.isspace() for char in x_owner_id):
         raise HTTPException(400, "X-Owner-ID must be a non-empty token without whitespace")
     if not settings.require_api_key:
+        _enforce_rate_limit(x_owner_id)
         return x_owner_id
     user = session.exec(select(User).where(User.owner_id == x_owner_id, User.active == True)).first()  # noqa: E712
     if user is None or not verify_api_key(x_api_key, user.api_key_hash):
         raise HTTPException(401, "Invalid API key or owner")
+    _enforce_rate_limit(user.owner_id)
     return user.owner_id
+
+
+def _enforce_rate_limit(owner_id: str) -> None:
+    now = time.monotonic()
+    window, count = _rate_window.get(owner_id, (now, 0))
+    if now - window >= 60:
+        window, count = now, 0
+    count += 1
+    _rate_window[owner_id] = (window, count)
+    if count > settings.api_rate_limit_per_minute:
+        raise HTTPException(429, "API rate limit exceeded")
+
+
+def _audit(session: Session, owner_id: str, action: str, resource_type: str,
+           resource_id: str | None = None, metadata: dict[str, Any] | None = None) -> None:
+    session.add(AuditEvent(owner_id=owner_id, action=action, resource_type=resource_type,
+                           resource_id=resource_id, metadata_json=json.dumps(metadata or {})))
 
 
 def _require_admin_key(x_api_key: str | None) -> None:
@@ -86,8 +129,51 @@ def provision_user(request: UserRequest, x_api_key: str | None = Header(default=
         raise HTTPException(409, "Owner already exists")
     secret = generate_api_key()
     session.add(User(id=str(uuid.uuid4()), owner_id=request.owner_id, api_key_hash=hash_api_key(secret)))
+    _audit(session, "user.provision", "user", request.owner_id)
     session.commit()
     return {"owner_id": request.owner_id, "api_key": secret}
+
+
+@app.post("/users/{owner_id}/rotate-key")
+def rotate_user_key(owner_id: str, x_api_key: str | None = Header(default=None), session: Session = Depends(get_session)):
+    _require_admin_key(x_api_key)
+    user = session.exec(select(User).where(User.owner_id == owner_id)).first()
+    if user is None:
+        raise HTTPException(404, "Owner not found")
+    secret = generate_api_key()
+    user.api_key_hash = hash_api_key(secret)
+    user.active = True
+    _audit(session, "user.rotate_key", "user", owner_id)
+    session.add(user)
+    session.commit()
+    return {"owner_id": owner_id, "api_key": secret}
+
+
+@app.post("/users/{owner_id}/disable")
+def disable_user(owner_id: str, x_api_key: str | None = Header(default=None), session: Session = Depends(get_session)):
+    _require_admin_key(x_api_key)
+    user = session.exec(select(User).where(User.owner_id == owner_id)).first()
+    if user is None:
+        raise HTTPException(404, "Owner not found")
+    user.active = False
+    _audit(session, "user.disable", "user", owner_id)
+    session.add(user)
+    session.commit()
+    return {"owner_id": owner_id, "active": False}
+
+
+@app.post("/users/{owner_id}/role")
+def set_user_role(owner_id: str, request: UserRoleRequest, x_api_key: str | None = Header(default=None),
+                  session: Session = Depends(get_session)):
+    _require_admin_key(x_api_key)
+    user = session.exec(select(User).where(User.owner_id == owner_id)).first()
+    if user is None:
+        raise HTTPException(404, "Owner not found")
+    user.role = request.role
+    _audit(session, "user.set_role", "user", owner_id, {"role": request.role})
+    session.add(user)
+    session.commit()
+    return {"owner_id": owner_id, "role": user.role}
 
 
 @app.get("/health")
@@ -108,6 +194,9 @@ def register_target(request: TargetRequest, owner_id: str = Depends(current_owne
     session.add(target)
     session.commit()
     session.refresh(target)
+    _audit(session, owner_id, "target.register", "target", str(target.id))
+    session.commit()
+    session.refresh(target)
     return target
 
 
@@ -123,6 +212,9 @@ def create_scan(target_id: int, owner_id: str = Depends(current_owner), session:
         raise HTTPException(404, "Authorized registered target not found")
     scan = Scan(id=str(uuid.uuid4()), target_id=target_id)
     session.add(scan)
+    session.commit()
+    session.refresh(scan)
+    _audit(session, owner_id, "scan.create", "scan", scan.id)
     session.commit()
     session.refresh(scan)
     return scan.model_dump()
@@ -215,7 +307,7 @@ def _extract_findings(transcript: list[str]) -> list[dict[str, Any]]:
     return []
 
 
-def _validate_agent_contract(transcript: list[str]) -> tuple[bool, list[str]]:
+def _validate_agent_contract(transcript: list[str], executed_specialists: set[str] | None = None) -> tuple[bool, list[str]]:
     required = {name for name, _ in ASSESSMENT_TASKS}
     for message in reversed(transcript):
         start_marker, end_marker = "<aegis-coverage>", "</aegis-coverage>"
@@ -229,7 +321,20 @@ def _validate_agent_contract(transcript: list[str]) -> tuple[bool, list[str]]:
             return False, []
         completed = payload.get("completed", []) if isinstance(payload, dict) else []
         completed = sorted({str(item) for item in completed}) if isinstance(completed, list) else []
-        return set(completed) == required, completed
+        findings_valid = False
+        for candidate in reversed(transcript):
+            fs, fe = "<aegis-findings>", "</aegis-findings>"
+            fstart = candidate.find(fs)
+            fend = candidate.find(fe, fstart + len(fs)) if fstart >= 0 else -1
+            if fstart >= 0 and fend >= 0:
+                try:
+                    findings_payload = json.loads(candidate[fstart + len(fs):fend].strip())
+                    findings_valid = isinstance(findings_payload, dict) and isinstance(findings_payload.get("findings"), list)
+                except json.JSONDecodeError:
+                    findings_valid = False
+                break
+        specialists_valid = executed_specialists is None or required.issubset(executed_specialists)
+        return set(completed) == required and findings_valid and specialists_valid, completed
     return False, []
 
 
@@ -330,6 +435,7 @@ async def _execute_scan(scan_id: str, worker_id: str) -> None:
                "one <aegis-coverage> JSON block containing the completed task names and one <aegis-findings> "
                "JSON block containing a findings array.")
     transcript: list[str] = []
+    executed_specialists: set[str] = set()
     agent_status = "completed"
     if not _model_ready():
         agent_status = "skipped_missing_credentials"
@@ -346,7 +452,7 @@ async def _execute_scan(scan_id: str, worker_id: str) -> None:
                     config={"configurable": {"thread_id": scan_id}}, stream_mode="updates", subgraphs=True, version="v2")
                 async for chunk in stream:
                     await check_cancel()
-                    _collect_agent_update(chunk, transcript)
+                    _collect_agent_update(chunk, transcript, executed_specialists)
                     await emit("agent_update", {"node": str(chunk.get("data", {})), "subagent": str(chunk.get("ns", [])), "update": str(chunk)[:2000]})
         else:
             graph = create_aegis_agent(settings.model)
@@ -354,9 +460,10 @@ async def _execute_scan(scan_id: str, worker_id: str) -> None:
                 config={"configurable": {"thread_id": scan_id}}, stream_mode="updates", subgraphs=True, version="v2")
             async for chunk in stream:
                 await check_cancel()
-                _collect_agent_update(chunk, transcript)
+                _collect_agent_update(chunk, transcript, executed_specialists)
                 await emit("agent_update", {"node": str(chunk.get("data", {})), "subagent": str(chunk.get("ns", [])), "update": str(chunk)[:2000]})
-    contract_ok, completed_tasks = _validate_agent_contract(transcript) if agent_status == "completed" else (True, [])
+    contract_ok, completed_tasks = (_validate_agent_contract(transcript, executed_specialists)
+                                    if agent_status == "completed" else (True, []))
     if agent_status == "completed" and not contract_ok:
         agent_status = "contract_failed"
         await emit("agent_contract_failed", {"required": [name for name, _ in ASSESSMENT_TASKS],
@@ -379,7 +486,18 @@ async def _execute_scan(scan_id: str, worker_id: str) -> None:
     await emit("scan_completed", {"artifact": artifact_path})
 
 
-def _collect_agent_update(chunk: Any, transcript: list[str]) -> None:
+def _collect_agent_update(chunk: Any, transcript: list[str], executed_specialists: set[str] | None = None) -> None:
+    if executed_specialists is not None and isinstance(chunk, dict):
+        namespaces = chunk.get("ns", [])
+        known = {name for name, _ in ASSESSMENT_TASKS}
+        if isinstance(namespaces, list):
+            for item in namespaces:
+                value = str(item)
+                executed_specialists.update(name for name in known
+                                            if value == name or value.startswith(f"{name}:") or value.endswith(f"/{name}"))
+        raw = chunk.get("data", {})
+        if isinstance(raw, dict):
+            executed_specialists.update(name for name in known if name in {str(key) for key in raw})
     raw = chunk.get("data", {}) if isinstance(chunk, dict) else {}
     if not isinstance(raw, dict):
         return
@@ -431,6 +549,48 @@ async def _run_scan_guarded(scan_id: str, worker_id: str) -> None:
         _scan_tasks.pop(scan_id, None)
 
 
+def _claim_next_scan() -> tuple[str, str] | None:
+    """Atomically claim one queued or expired scan from the database queue."""
+    from aegis.db import engine
+    now = datetime.now(timezone.utc)
+    worker_id = str(uuid.uuid4())
+    with Session(engine) as session:
+        candidate = session.exec(select(Scan).where(
+            or_(Scan.status == "queued", and_(Scan.status == "running", Scan.lease_expires_at < now))
+        ).order_by(Scan.created_at).limit(1)).first()
+        if candidate is None:
+            return None
+        lease = datetime.fromtimestamp(now.timestamp() + settings.scan_lease_seconds, tz=timezone.utc)
+        result = session.exec(update(Scan).where(
+            Scan.id == candidate.id,
+            or_(Scan.status == "queued", and_(Scan.status == "running", Scan.lease_expires_at < now)),
+        ).values(status="running", started_at=now, lease_expires_at=lease,
+                 worker_id=worker_id, cancel_requested=False))
+        if result.rowcount != 1:
+            return None
+        session.commit()
+        return candidate.id, worker_id
+
+
+async def _scan_worker_loop() -> None:
+    """Database-backed worker loop; another API process can safely reclaim expired leases."""
+    while not _worker_stop.is_set():
+        try:
+            claim = _claim_next_scan()
+        except Exception:
+            await asyncio.sleep(settings.worker_poll_seconds)
+            continue
+        if claim:
+            scan_id, worker_id = claim
+            _scan_tasks[scan_id] = asyncio.create_task(_run_scan_guarded(scan_id, worker_id))
+            continue
+        try:
+            await asyncio.wait_for(_worker_wakeup.wait(), timeout=settings.worker_poll_seconds)
+            _worker_wakeup.clear()
+        except asyncio.TimeoutError:
+            pass
+
+
 @app.post("/scans/{scan_id}/start", status_code=202)
 async def start_scan(scan_id: str, owner_id: str = Depends(current_owner), session: Session = Depends(get_session)):
     scan = session.get(Scan, scan_id)
@@ -439,18 +599,19 @@ async def start_scan(scan_id: str, owner_id: str = Depends(current_owner), sessi
         raise HTTPException(404, "Scan not found")
     if scan.status in {"completed", "failed", "cancelled", "timed_out"}:
         raise HTTPException(409, "Scan is already finished")
-    worker_id = str(uuid.uuid4())
     now = datetime.now(timezone.utc)
-    lease = datetime.fromtimestamp(now.timestamp() + settings.scan_lease_seconds, tz=timezone.utc)
     result = session.exec(update(Scan).where(
         Scan.id == scan_id,
         or_(Scan.status == "queued", and_(Scan.status == "running", Scan.lease_expires_at < now)),
-    ).values(status="running", started_at=now, lease_expires_at=lease, worker_id=worker_id, cancel_requested=False))
+    ).values(status="queued", worker_id=None, lease_expires_at=None, cancel_requested=False))
     if result.rowcount != 1:
         raise HTTPException(409, "Scan is already running or was claimed by another worker")
     session.commit()
     scan = session.get(Scan, scan_id)
-    _scan_tasks[scan_id] = asyncio.create_task(_run_scan_guarded(scan_id, worker_id))
+    _audit(session, owner_id, "scan.start", "scan", scan_id)
+    session.commit()
+    session.refresh(scan)
+    _worker_wakeup.set()
     return scan.model_dump()
 
 
@@ -468,6 +629,9 @@ async def cancel_scan(scan_id: str, owner_id: str = Depends(current_owner), sess
         scan.finished_at = datetime.now(timezone.utc)
     session.add(scan)
     session.commit()
+    _audit(session, owner_id, "scan.cancel", "scan", scan_id)
+    session.commit()
+    session.refresh(scan)
     return scan.model_dump()
 
 
