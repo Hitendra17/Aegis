@@ -10,6 +10,8 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      API_KEY: ${API_KEY:-}
+      REQUIRE_API_KEY: ${REQUIRE_API_KEY:-true}
     volumes: ["artifacts:/data/artifacts"]
     ports: ["8000:8000"]
     depends_on:
@@ -18,7 +20,10 @@ services:
   frontend:
     build: .
     command: ["streamlit", "run", "aegis/streamlit_app.py", "--server.address=0.0.0.0", "--server.port=8501"]
-    environment: {API_URL: "http://api:8000"}
+    environment:
+      API_URL: "http://api:8000"
+      API_KEY: ${API_KEY:-}
+      OWNER_ID: ${OWNER_ID:-local}
     ports: ["8501:8501"]
     depends_on: [api]
   postgres:

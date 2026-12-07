@@ -11,6 +11,15 @@ class Target(SQLModel, table=True):
     name: str
     base_url: str
     authorization_confirmed: bool = False
+    owner_id: str = "local"
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class User(SQLModel, table=True):
+    id: str = Field(primary_key=True)
+    owner_id: str = Field(index=True, unique=True)
+    api_key_hash: str
+    active: bool = True
     created_at: datetime = Field(default_factory=utcnow)
 
 
@@ -21,6 +30,10 @@ class Scan(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
     finished_at: datetime | None = None
     artifact_path: str | None = None
+    started_at: datetime | None = None
+    lease_expires_at: datetime | None = None
+    worker_id: str | None = None
+    cancel_requested: bool = False
 
 
 class Finding(SQLModel, table=True):
@@ -31,6 +44,10 @@ class Finding(SQLModel, table=True):
     confidence: float = 1.0
     evidence: str
     verified: bool = False
+    category: str = "unknown"
+    endpoint: str = ""
+    severity_rationale: str | None = None
+    remediation: str | None = None
 
 
 class ScanEvent(SQLModel, table=True):
