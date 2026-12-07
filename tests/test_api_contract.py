@@ -6,8 +6,20 @@ from aegis.api import _extract_findings, _validate_agent_contract, app
 
 def test_agent_contract_requires_all_specialists():
     completed = [name for name, _ in ASSESSMENT_TASKS]
-    transcript = [f'<aegis-coverage>{{"completed": {json.dumps(completed)}}}</aegis-coverage>']
-    assert _validate_agent_contract(transcript) == (True, sorted(completed))
+    transcript = [
+        f'<aegis-coverage>{{"completed": {json.dumps(completed)}}}</aegis-coverage>',
+        '<aegis-findings>{"findings": []}</aegis-findings>',
+    ]
+    assert _validate_agent_contract(transcript, set(completed)) == (True, sorted(completed))
+
+
+def test_agent_contract_rejects_claimed_but_unexecuted_specialists():
+    completed = [name for name, _ in ASSESSMENT_TASKS]
+    transcript = [
+        f'<aegis-coverage>{{"completed": {json.dumps(completed)}}}</aegis-coverage>',
+        '<aegis-findings>{"findings": []}</aegis-findings>',
+    ]
+    assert _validate_agent_contract(transcript, {completed[0]})[0] is False
 
 
 def test_findings_are_normalized_and_confidence_is_bounded():

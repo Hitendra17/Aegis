@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     scanner_container_image: str | None = None
     scanner_container_network: str = "aegis_default"
     auto_migrate_dev: bool = True
+    worker_poll_seconds: float = 1.0
+    api_rate_limit_per_minute: int = 120
 
 
 settings = Settings()
