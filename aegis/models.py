@@ -1,0 +1,41 @@
+from datetime import datetime, timezone
+from sqlmodel import SQLModel, Field
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class Target(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    name: str
+    base_url: str
+    authorization_confirmed: bool = False
+    created_at: datetime = Field(default_factory=utcnow)
+
+
+class Scan(SQLModel, table=True):
+    id: str = Field(primary_key=True)
+    target_id: int = Field(foreign_key="target.id")
+    status: str = "queued"
+    created_at: datetime = Field(default_factory=utcnow)
+    finished_at: datetime | None = None
+    artifact_path: str | None = None
+
+
+class Finding(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    scan_id: str = Field(foreign_key="scan.id", index=True)
+    title: str
+    severity: str = "info"
+    confidence: float = 1.0
+    evidence: str
+    verified: bool = False
+
+
+class ScanEvent(SQLModel, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    scan_id: str = Field(foreign_key="scan.id", index=True)
+    event_type: str
+    payload: str
+    created_at: datetime = Field(default_factory=utcnow)

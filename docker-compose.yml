@@ -1,0 +1,42 @@
+services:
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://aegis:aegis@postgres:5432/aegis
+      CHECKPOINT_DATABASE_URL: postgresql://aegis:aegis@postgres:5432/aegis
+      REDIS_URL: redis://redis:6379/0
+      ARTIFACT_DIR: /data/artifacts
+      MODEL: ${MODEL:-anthropic:claude-sonnet-4-5}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+    volumes: ["artifacts:/data/artifacts"]
+    ports: ["8000:8000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_started}
+  frontend:
+    build: .
+    command: ["streamlit", "run", "aegis/streamlit_app.py", "--server.address=0.0.0.0", "--server.port=8501"]
+    environment: {API_URL: "http://api:8000"}
+    ports: ["8501:8501"]
+    depends_on: [api]
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: aegis
+      POSTGRES_USER: aegis
+      POSTGRES_PASSWORD: aegis
+    volumes: ["postgres:/var/lib/postgresql/data"]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U aegis -d aegis"], interval: 5s, timeout: 3s, retries: 20}
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["redis:/data"]
+  lab:
+    build: ./lab
+    ports: ["8001:8001"]
+volumes:
+  postgres:
+  redis:
+  artifacts:
