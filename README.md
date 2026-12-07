@@ -1,4 +1,4 @@
-# Aegis (HoneyBees)
+# Aegis 
 
 Aegis is an authorization-first web assessment platform. This initial implementation intentionally limits target registration to HTTP endpoints on `localhost`, `127.0.0.1`, `::1`, or the bundled Compose service named `lab`. It performs a bounded, read-only GET discovery and has no shell, exploit, credential, or mutation tools.
 
